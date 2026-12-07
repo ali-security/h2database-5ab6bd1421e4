@@ -5,9 +5,13 @@
  */
 package org.h2.test.jdbc;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.sql.PreparedStatement;
@@ -39,6 +43,7 @@ import org.h2.jdbc.JdbcConnection;
 import org.h2.test.TestBase;
 import org.h2.test.TestDb;
 import org.h2.util.IOUtils;
+import org.w3c.dom.Document;
 import org.w3c.dom.Node;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
@@ -48,6 +53,8 @@ import org.xml.sax.SAXException;
  */
 public class TestSQLXML extends TestDb {
     private static final String XML = "<xml a=\"v\">Text</xml>";
+
+    private static final String XXE_SECRET = "H2 XXE secret";
 
     private JdbcConnection conn;
     private Statement stat;
@@ -71,6 +78,7 @@ public class TestSQLXML extends TestDb {
         stat.execute("INSERT INTO TEST VALUES (1, NULL)");
         testGetters();
         testSetters();
+        testXXE();
         conn.close();
         deleteDb(getTestName());
     }
@@ -165,6 +173,84 @@ public class TestSQLXML extends TestDb {
         assertThrows(ErrorCode.FEATURE_NOT_SUPPORTED_1, sqlxml).setResult(Result.class);
         // null
         testSettersImpl(null);
+    }
+
+    private void testXXE() throws Exception {
+        new File(System.getProperty("java.io.tmpdir")).mkdirs();
+        File secret = File.createTempFile("h2-xxe", ".txt");
+        try {
+            try (Writer w = new OutputStreamWriter(new FileOutputStream(secret), StandardCharsets.UTF_8)) {
+                w.write(XXE_SECRET);
+            }
+            String xml = "<?xml version=\"1.0\"?><!DOCTYPE xml [<!ENTITY xxe SYSTEM \"" + secret.toURI()
+                    + "\">]><xml>&xxe;</xml>";
+            PreparedStatement prep = conn.prepareStatement("UPDATE TEST SET X = ?");
+            prep.setString(1, xml);
+            assertEquals(1, prep.executeUpdate());
+            StringBuilder leaked = new StringBuilder();
+            // DOMSource (also used for null)
+            checkXXE(leaked, null);
+            checkXXE(leaked, DOMSource.class);
+            // SAXSource
+            checkXXE(leaked, SAXSource.class);
+            // StAXSource
+            checkXXE(leaked, StAXSource.class);
+            // StreamSource
+            checkXXE(leaked, StreamSource.class);
+            if (leaked.length() > 0) {
+                fail("External entity was resolved by" + leaked);
+            }
+        } finally {
+            secret.delete();
+        }
+    }
+
+    private void checkXXE(StringBuilder leaked, Class<? extends Source> sourceClass) throws SQLException {
+        String content = readXXE(sourceClass);
+        if (content != null && content.contains(XXE_SECRET)) {
+            leaked.append(' ').append(sourceClass != null ? sourceClass.getSimpleName() : "null");
+        }
+    }
+
+    /**
+     * Reads the stored XML through the source of the specified class the way a
+     * consumer would.
+     *
+     * @param sourceClass the source class, or {@code null}
+     * @return the parsed text content, or {@code null} if the parser has
+     *         rejected the document
+     */
+    private String readXXE(Class<? extends Source> sourceClass) throws SQLException {
+        ResultSet rs = stat.executeQuery("SELECT X FROM TEST");
+        assertTrue(rs.next());
+        SQLXML sqlxml = rs.getSQLXML(1);
+        Source source;
+        try {
+            source = sqlxml.getSource(sourceClass);
+        } catch (SQLException e) {
+            // the document was rejected
+            return null;
+        }
+        try {
+            if (source instanceof DOMSource) {
+                return ((Document) ((DOMSource) source).getNode()).getDocumentElement().getTextContent();
+            } else if (source instanceof StAXSource) {
+                XMLStreamReader reader = ((StAXSource) source).getXMLStreamReader();
+                StringBuilder builder = new StringBuilder();
+                while (reader.hasNext()) {
+                    if (reader.next() == XMLStreamReader.CHARACTERS) {
+                        builder.append(reader.getText());
+                    }
+                }
+                return builder.toString();
+            }
+            StringWriter writer = new StringWriter();
+            TransformerFactory.newInstance().newTransformer().transform(source, new StreamResult(writer));
+            return writer.toString();
+        } catch (XMLStreamException | TransformerException e) {
+            // the document was rejected
+            return null;
+        }
     }
 
     private void assertXML(String actual) {
